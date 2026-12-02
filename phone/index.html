@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ECG Screener</title>
+<style>
+:root{--ink:#1f2430;--paper:#fbf6f3;--line:#e6d9d4;--green:#1f8a4c;--red:#c62828;--amber:#f0a81a;--grey:#6b7280}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.app{max-width:560px;margin:0 auto;padding:12px}
+h1{margin:0 0 8px;font-size:22px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button,select{min-height:44px;font:inherit;border:2px solid var(--ink);border-radius:8px;background:#fff;color:var(--ink);padding:0 14px}
+button{font-weight:600}
+button.primary{background:var(--ink);color:#fff}
+.toggle{display:flex;align-items:center;gap:8px;min-height:44px}
+.toggle input{width:22px;height:22px}
+#status{color:var(--grey);margin:4px 0}
+.strip{position:relative;height:180px;background:#fff;border:1px solid var(--line);border-radius:6px;margin:8px 0 2px}
+.strip canvas{position:absolute;left:0;top:0;width:100%;height:100%}
+#loss{font-size:16px;color:var(--grey);margin:0 0 8px}
+.stat{display:grid;grid-template-columns:1fr auto auto;gap:18px;align-items:center;margin:10px 0}
+.bar{height:10px;background:var(--line);border-radius:5px;margin-top:6px;overflow:hidden}
+.bar div{height:100%;width:0;background:var(--ink);transition:width .4s}
+.big{font-size:44px;font-weight:800;line-height:1}
+.small{font-size:16px;color:var(--grey)}
+#card{display:none;border:2px solid var(--ink);border-radius:10px;overflow:hidden;margin:12px 0;background:#fff}
+#card .head{padding:14px;font-size:30px;font-weight:800}
+#card.NORMAL .head{background:var(--green);color:#fff}
+#card.DOCTOR .head{background:var(--red);color:#fff}
+#card.RETAKE .head{background:var(--amber);color:var(--ink)}
+#card .body{padding:12px 14px}
+#card dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:10px 0}
+#card dt{color:var(--grey)}
+#card dd{margin:0;font-weight:600}
+.note{font-weight:700;margin:8px 0 0}
+h2{font-size:18px;margin:18px 0 6px}
+#history{list-style:none;margin:0;padding:0}
+#history li button{width:100%;text-align:left;display:flex;justify-content:space-between;gap:8px;margin-bottom:6px}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;vertical-align:middle}
+.dot.NORMAL{background:var(--green)}.dot.DOCTOR{background:var(--red)}.dot.RETAKE{background:var(--amber)}
+#print{display:none}
+@media print{
+  .app{display:none}
+  #print{display:block;color:#000}
+  #print canvas{width:100%;display:block;margin:6px 0;border:1px solid #ccc}
+  @page{margin:12mm}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>ECG Screener</h1>
+  <div class="row">
+    <button id="btnConnect" class="primary">Connect</button>
+    <label class="toggle"><input type="checkbox" id="fake"> Fake device</label>
+  </div>
+  <div class="row" id="fakeTools" style="display:none;margin-top:6px">
+    <button id="btnFake">Start fake screening</button>
+    <select id="fakeResult" aria-label="Fake result">
+      <option value="NORMAL">NORMAL</option>
+      <option value="SEE A DOCTOR">SEE A DOCTOR</option>
+      <option value="RETAKE">RETAKE</option>
+    </select>
+  </div>
+  <div id="status">Not connected</div>
+
+  <div class="strip"><canvas id="grid"></canvas><canvas id="trace"></canvas></div>
+  <p id="loss">Packets lost: 0 of 0</p>
+
+  <div class="stat">
+    <div><div id="state">Idle</div><div class="bar"><div id="bar"></div></div></div>
+    <div><div class="big" id="hr">--</div><div class="small">BPM</div></div>
+    <div><div id="bat" style="font-weight:700">--</div><div class="small">battery</div></div>
+  </div>
+
+  <div id="card">
+    <div class="head" id="cWord"></div>
+    <div class="body">
+      <div id="cReason"></div>
+      <dl>
+        <dt>Heart rate</dt><dd id="cHr"></dd>
+        <dt>Beats</dt><dd id="cBeats"></dd>
+        <dt>CV</dt><dd id="cCv"></dd>
+        <dt>RMSSD</dt><dd id="cRmssd"></dd>
+        <dt id="cAiT">AI score</dt><dd id="cAi"></dd>
+        <dt>Time</dt><dd id="cTime"></dd>
+      </dl>
+      <div class="note">Screening only - not a diagnosis</div>
+    </div>
+  </div>
+
+  <h2>History</h2>
+  <ul id="history"></ul>
+  <div class="row">
+    <button id="btnPdf">Export PDF</button>
+    <button id="btnClear">Clear history</button>
+  </div>
+</div>
+<div id="print"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SVC = '7a1e0001-5c3b-4f0e-9a1d-2b8c4e6f0a10';
+const U = n => `7a1e000${n}-5c3b-4f0e-9a1d-2b8c4e6f0a10`;
+const N = 900;                 // 3 s at 300 Hz
+const STATES = ['Idle', 'Waiting for contact', 'Recording', 'Done', 'Lead off'];
+
+/* ---------- strip drawing (sweep) ---------- */
+const gridC = $('grid'), traceC = $('trace');
+const gctx = gridC.getContext('2d'), tctx = traceC.getContext('2d');
+let W = 0, H = 0, pos = 0, lastY = null, base = 2048, maxAbs = 200;
+let queue = [], lastSeq = null, lost = 0, got = 0;
+
+function grid(ctx, w, h, n) {
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+  const step = w / n;
+  for (let i = 0; i * step <= w; i += 12) {          // 12 samples = 40 ms
+    ctx.strokeStyle = i % 60 === 0 ? '#eab5b5' : '#f6dede';   // 60 samples = 200 ms
+    ctx.lineWidth = i % 60 === 0 ? 1 : 0.6;
+    ctx.beginPath(); ctx.moveTo(i * step, 0); ctx.lineTo(i * step, h); ctx.stroke();
+  }
+  for (let y = 0; y <= h; y += step * 12) {
+    ctx.strokeStyle = '#f6dede'; ctx.lineWidth = 0.6;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+}
+function sizeCanvases() {
+  const dpr = window.devicePixelRatio || 1;
+  W = gridC.clientWidth; H = gridC.clientHeight;
+  for (const c of [gridC, traceC]) { c.width = W * dpr; c.height = H * dpr; }
+  gctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  tctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  tctx.lineWidth = 2; tctx.strokeStyle = '#111'; tctx.lineJoin = 'round'; tctx.lineCap = 'round';
+  grid(gctx, W, H, N); pos = 0; lastY = null;
+}
+function frame() {                      // draw only new samples, once per frame
+  if (queue.length) {
+    const px = W / N;
+    for (const v of queue) {
+      const x = pos * px;
+      tctx.clearRect(x, 0, px + 10, H);                  // sweep gap ahead of the pen
+      let y = null;
+      if (!isNaN(v)) {
+        base += (v - base) * 0.003;
+        maxAbs = Math.max(Math.abs(v - base), maxAbs * 0.998, 60);
+        y = H / 2 - (v - base) * (H * 0.42 / maxAbs);
+      }
+      if (y !== null && lastY !== null) {
+        tctx.beginPath(); tctx.moveTo(x - px, lastY); tctx.lineTo(x, y); tctx.stroke();
+      }
+      lastY = y;
+      if (++pos >= N) { pos = 0; lastY = null; }
+    }
+    queue = [];
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ---------- the four entry points (fake and real both use these) ---------- */
+let state = 0, rec = [], lastResultShown = null;
+
+function onEcgPacket(dv) {
+  const seq = dv.getUint16(0, true);
+  if (lastSeq !== null) {
+    const gap = (seq - lastSeq - 1) & 0xffff;
+    if (gap > 0 && gap < 1000) {
+      lost += gap; got += gap;
+      for (let k = 0; k < Math.min(gap * 9, 300); k++) queue.push(NaN);   // gap in the strip
+    }
+  }
+  lastSeq = seq; got++;
+  for (let i = 0; i < 9; i++) {
+    const v = dv.getUint16(2 + 2 * i, true);
+    queue.push(v === 0xffff ? NaN : v);                  // 0xFFFF = lead off: leave a gap
+    if (state === 2) rec.push(v);
+  }
+  if (rec.length > 9000) rec.splice(0, rec.length - 9000);
+  $('loss').textContent = `Packets lost: ${lost} of ${got} (${(100 * lost / got).toFixed(2)} %)`;
+}
+
+function onState(dv) {
+  const s = dv.getUint8(0), secs = dv.getUint8(1);
+  if (s === 2 && state !== 2) rec = [];                  // new recording starts
+  state = s;
+  $('state').textContent = s === 2 ? `Recording ${secs} / 30 s` : (STATES[s] || 'Idle');
+  $('bar').style.width = s === 2 ? (secs / 30 * 100) + '%' : s === 3 ? '100%' : '0%';
+}
+
+function onHeartRate(dv) {
+  const bpm = dv.getUint8(1);
+  $('hr').textContent = bpm ? bpm : '--';                // 0 = no rate yet
+}
+
+function showBattery(p) { $('bat').textContent = p === 0 ? '--' : p + '%'; }   // device may report 0
+
+function onResult(text) {
+  let r;
+  try { r = JSON.parse(text); } catch (e) { $('status').textContent = 'Result could not be read'; return; }
+  if (!r.time) r.time = new Date().toISOString();
+  const samples = rec.slice(-9000);
+  const entry = { r, s: samples.length ? toB64(samples) : '' };
+  hist.unshift(entry); hist = hist.slice(0, 20);
+  saveHist(); renderHist(); showEntry(entry);
+}
+
+/* ---------- result card ---------- */
+function cls(word) {
+  const k = (word || '').toUpperCase();
+  return k === 'NORMAL' ? 'NORMAL' : k.includes('DOCTOR') ? 'DOCTOR' : k === 'RETAKE' ? 'RETAKE' : '';
+}
+function fmtTime(t) { const d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(); }
+function num(x, f) { return typeof x === 'number' ? f(x) : '--'; }
+
+function showEntry(e) {
+  const r = e.r; lastResultShown = e;
+  $('card').style.display = 'block';
+  $('card').className = cls(r.result);
+  $('cWord').textContent = r.result || '--';
+  $('cReason').textContent = r.reason || '';
+  $('cHr').textContent = num(r.hr, x => x + ' BPM');
+  $('cBeats').textContent = (r.beats ?? '--') + (r.secs != null ? ` in ${r.secs} s` : '');
+  $('cCv').textContent = num(r.cv, x => (x * 100).toFixed(1) + ' %');
+  $('cRmssd').textContent = num(r.rmssd_ms, x => x.toFixed(0) + ' ms');
+  const hasAi = r.ai != null;
+  $('cAiT').style.display = $('cAi').style.display = hasAi ? '' : 'none';
+  if (hasAi) $('cAi').textContent = Number(r.ai).toFixed(2);
+  $('cTime').textContent = fmtTime(r.time);
+}
+
+/* ---------- history (localStorage) ---------- */
+let hist = [];
+function toB64(arr) {
+  const u = new Uint8Array(new Uint16Array(arr).buffer); let s = '';
+  for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+  return btoa(s);
+}
+function fromB64(b) {
+  const s = atob(b), u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+  return new Uint16Array(u.buffer);
+}
+function loadHist() { try { hist = JSON.parse(localStorage.getItem('ecg-history')) || []; } catch (e) { hist = []; } }
+function saveHist() {
+  try { localStorage.setItem('ecg-history', JSON.stringify(hist)); }
+  catch (e) {                                            // storage full: keep strips only for the newest
+    hist.forEach((h, i) => { if (i > 0) h.s = ''; });
+    try { localStorage.setItem('ecg-history', JSON.stringify(hist)); } catch (e2) {}
+  }
+}
+function renderHist() {
+  const ul = $('history'); ul.innerHTML = '';
+  if (!hist.length) { ul.innerHTML = '<li class="small">No results yet.</li>'; return; }
+  hist.forEach(e => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    const left = document.createElement('span'), right = document.createElement('span');
+    const dot = document.createElement('span'); dot.className = 'dot ' + cls(e.r.result);
+    left.append(dot, (e.r.result || '--') + '  ');
+    right.textContent = fmtTime(e.r.time) + (e.r.hr ? ' · ' + e.r.hr + ' BPM' : '');
+    b.append(left, right); b.onclick = () => showEntry(e);
+    li.append(b); ul.append(li);
+  });
+}
+$('btnClear').onclick = () => {
+  if (confirm('Delete all saved results?')) { hist = []; saveHist(); renderHist(); }
+};
+
+/* ---------- PDF export (print view) ---------- */
+function drawRow(c, arr) {
+  const w = c.width, h = c.height, ctx = c.getContext('2d');
+  grid(ctx, w, h, 3000);
+  let sum = 0, n = 0;
+  for (const v of arr) if (v !== 0xffff) { sum += v; n++; }
+  const b = n ? sum / n : 2048; let m = 60;
+  for (const v of arr) if (v !== 0xffff) m = Math.max(m, Math.abs(v - b));
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 1.2; ctx.beginPath();
+  let pen = false;
+  arr.forEach((v, i) => {
+    if (v === 0xffff) { pen = false; return; }
+    const x = i * w / 3000, y = h / 2 - (v - b) * (h * 0.42 / m);
+    pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true;
+  });
+  ctx.stroke();
+}
+$('btnPdf').onclick = () => {
+  const e = lastResultShown;
+  if (!e) { alert('No result to export yet.'); return; }
+  const r = e.r, p = $('print'), d = new Date(r.time);
+  const stamp = isNaN(d) ? 'result' : d.toISOString().slice(0, 16).replace('T', ' ').replace(':', '-');
+  p.innerHTML = '';
+  const add = (tag, text) => { const x = document.createElement(tag); x.textContent = text; p.append(x); };
+  add('h2', 'ECG screening – ' + stamp);
+  add('h1', r.result || '--');
+  add('p', r.reason || '');
+  add('p', [num(r.hr, x => x + ' BPM'), r.beats != null ? r.beats + ' beats' : '',
+            num(r.cv, x => 'CV ' + (x * 100).toFixed(1) + ' %'), num(r.rmssd_ms, x => 'RMSSD ' + x.toFixed(0) + ' ms'),
+            r.ai != null ? 'AI score ' + Number(r.ai).toFixed(2) : '', fmtTime(r.time)].filter(Boolean).join('  |  '));
+  add('p', 'Screening only - not a diagnosis');
+  if (e.s) {
+    const s = fromB64(e.s);
+    for (let i = 0; i < 3; i++) {
+      const c = document.createElement('canvas'); c.width = 1000; c.height = 150; p.append(c);
+      drawRow(c, Array.from(s.slice(i * 3000, (i + 1) * 3000)));
+    }
+    add('p', '10 s per row, 25 mm/s style grid (major line = 200 ms).');
+  }
+  document.title = 'ECG screening – ' + stamp;
+  window.print();
+};
+
+/* ---------- fake device ---------- */
+let fakeOn = false, fakeT = 0, fakeSeq = 0, fakeTimers = [], fakeRun = false;
+function fakeSample() {                                  // 72 BPM, 12-bit counts around 2048
+  const beat = 60 / 72, ph = (fakeT % beat) - 0.25;
+  const v = 2048 + 600 * Math.exp(-((ph / 0.012) ** 2) / 2)
+          + 130 * Math.exp(-(((ph - 0.25) / 0.05) ** 2) / 2)
+          + 8 * (Math.random() - 0.5);
+  fakeT += 1 / 300;
+  return Math.round(v);
+}
+function fakeState(s, secs) { const dv = new DataView(new ArrayBuffer(2)); dv.setUint8(0, s); dv.setUint8(1, secs); onState(dv); }
+function fakeResultText() {
+  const w = $('fakeResult').value, now = new Date().toISOString();
+  const base = { result: w, secs: 30, time: now };
+  if (w === 'NORMAL') return JSON.stringify({ ...base, reason: 'Regular rhythm', hr: 72, beats: 36, cv: 0.04, rmssd_ms: 32, ai: 0.08 });
+  if (w === 'RETAKE') return JSON.stringify({ ...base, reason: 'Too much noise. Hold still and retake.', hr: 70, beats: 30, cv: 0.31, rmssd_ms: 120, ai: null });
+  return JSON.stringify({ ...base, reason: 'Irregular rhythm', hr: 96, beats: 48, cv: 0.21, rmssd_ms: 88, ai: 0.91 });
+}
+function startFake() {
+  lastSeq = null;
+  fakeTimers.push(setInterval(() => {                    // 9 samples every 30 ms = 300 Hz
+    const dv = new DataView(new ArrayBuffer(20));
+    dv.setUint16(0, fakeSeq++ & 0xffff, true);
+    for (let i = 0; i < 9; i++) dv.setUint16(2 + 2 * i, fakeSample(), true);
+    onEcgPacket(dv);
+  }, 30));
+  fakeTimers.push(setInterval(() => {
+    const dv = new DataView(new ArrayBuffer(2)); dv.setUint8(1, 72); onHeartRate(dv);
+  }, 1000));
+}
+function stopFake() { fakeTimers.forEach(clearInterval); fakeTimers = []; fakeRun = false; fakeState(0, 0); }
+$('btnFake').onclick = () => {
+  if (fakeRun) return; fakeRun = true; let sec = 0;
+  fakeState(1, 0);
+  setTimeout(() => {
+    if (!fakeOn) return;
+    fakeState(2, 0);
+    const iv = setInterval(() => {
+      if (!fakeOn) { clearInterval(iv); return; }
+      fakeState(2, ++sec);
+      if (sec >= 30) {
+        clearInterval(iv); fakeState(3, 30);
+        setTimeout(() => { if (fakeOn) { onResult(fakeResultText()); fakeState(0, 0); } fakeRun = false; }, 500);
+      }
+    }, 1000);
+  }, 2000);
+};
+$('fake').onchange = e => {
+  fakeOn = e.target.checked;
+  $('fakeTools').style.display = fakeOn ? 'flex' : 'none';
+  if (fakeOn) {
+    if (device && device.gatt.connected) device.gatt.disconnect();
+    setStatus('Fake device running'); startFake();
+  } else { stopFake(); setStatus('Not connected'); }
+};
+
+/* ---------- real Bluetooth ---------- */
+let device = null;
+function setStatus(t) { $('status').textContent = t; }
+
+async function listen(svc, uuid, fn) {
+  const c = await svc.getCharacteristic(uuid);
+  c.addEventListener('characteristicvaluechanged', fn);
+  await c.startNotifications();
+  return c;
+}
+async function subscribe(gatt) {
+  lastSeq = null;
+  const ecg = await gatt.getPrimaryService(SVC);
+  await listen(ecg, U(2), e => onEcgPacket(e.target.value));
+  await listen(ecg, U(3), e => onState(e.target.value));
+  const resultChar = await ecg.getCharacteristic(U(4));
+  resultChar.addEventListener('characteristicvaluechanged', async e => {
+    let text = new TextDecoder().decode(e.target.value);
+    try { JSON.parse(text); }                            // cut off? read the full value instead
+    catch (err) { text = new TextDecoder().decode(await resultChar.readValue()); }
+    onResult(text);
+  });
+  await resultChar.startNotifications();
+  const hr = await gatt.getPrimaryService('heart_rate');
+  await listen(hr, 'heart_rate_measurement', e => onHeartRate(e.target.value));
+  try {
+    const bat = await gatt.getPrimaryService('battery_service');
+    const bl = await bat.getCharacteristic('battery_level');
+    showBattery((await bl.readValue()).getUint8(0));
+    await listen(bat, 'battery_level', e => showBattery(e.target.value.getUint8(0)));
+  } catch (err) { showBattery(0); }
+}
+function onDisconnect() { setStatus('Disconnected'); $('btnConnect').textContent = 'Reconnect'; }
+
+$('btnConnect').onclick = async () => {
+  if (fakeOn) { alert('Turn off "Fake device" first.'); return; }
+  if (!navigator.bluetooth) { setStatus('Web Bluetooth needs Chrome on Android (or desktop) over https'); return; }
+  if (device && device.gatt.connected) { device.gatt.disconnect(); return; }
+  try {
+    setStatus('Connecting');
+    if (!device) {                                       // picker only the first time, from a click
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ name: 'ECG-Screener' }],
+        optionalServices: [SVC, 'heart_rate', 'battery_service'] });
+      device.addEventListener('gattserverdisconnected', onDisconnect);
+    }
+    const gatt = await device.gatt.connect();
+    await subscribe(gatt);
+    setStatus('Connected to ' + (device.name || 'ECG-Screener'));
+    $('btnConnect').textContent = 'Disconnect';
+  } catch (err) {
+    setStatus(device ? 'Disconnected: ' + err.message : 'Not connected');
+    if (device) $('btnConnect').textContent = 'Reconnect';
+  }
+};
+
+/* ---------- start ---------- */
+window.addEventListener('resize', sizeCanvases);
+sizeCanvases(); loadHist(); renderHist(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
