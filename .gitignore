@@ -1,0 +1,8 @@
+# Keep out of the public repo
+events.csv
+events_*.csv
+ecg/
+ecg_*/
+__pycache__/
+*.pyc
+.vscode/

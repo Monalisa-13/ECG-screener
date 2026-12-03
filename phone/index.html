@@ -219,13 +219,13 @@ function showEntry(e) {
   $('card').className = cls(r.result);
   $('cWord').textContent = r.result || '--';
   $('cReason').textContent = r.reason || '';
-  $('cHr').textContent = num(r.hr, x => x + ' BPM');
+  $('cHr').textContent = r.hr > 0 ? r.hr + ' BPM' : '--';          // hr 0 = no rate
   $('cBeats').textContent = (r.beats ?? '--') + (r.secs != null ? ` in ${r.secs} s` : '');
   $('cCv').textContent = num(r.cv, x => (x * 100).toFixed(1) + ' %');
   $('cRmssd').textContent = num(r.rmssd_ms, x => x.toFixed(0) + ' ms');
   const hasAi = r.ai != null;
   $('cAiT').style.display = $('cAi').style.display = hasAi ? '' : 'none';
-  if (hasAi) $('cAi').textContent = Number(r.ai).toFixed(2);
+  if (hasAi) $('cAi').textContent = Number(r.ai).toFixed(2) + (r.ai_dummy ? ' (test model)' : '');
   $('cTime').textContent = fmtTime(r.time);
 }
 
@@ -257,7 +257,7 @@ function renderHist() {
     const left = document.createElement('span'), right = document.createElement('span');
     const dot = document.createElement('span'); dot.className = 'dot ' + cls(e.r.result);
     left.append(dot, (e.r.result || '--') + '  ');
-    right.textContent = fmtTime(e.r.time) + (e.r.hr ? ' · ' + e.r.hr + ' BPM' : '');
+    right.textContent = fmtTime(e.r.time) + ' · ' + (e.r.hr > 0 ? e.r.hr + ' BPM' : '--');
     b.append(left, right); b.onclick = () => showEntry(e);
     li.append(b); ul.append(li);
   });
@@ -293,9 +293,9 @@ $('btnPdf').onclick = () => {
   add('h2', 'ECG screening – ' + stamp);
   add('h1', r.result || '--');
   add('p', r.reason || '');
-  add('p', [num(r.hr, x => x + ' BPM'), r.beats != null ? r.beats + ' beats' : '',
+  add('p', [r.hr > 0 ? r.hr + ' BPM' : 'HR --', r.beats != null ? r.beats + ' beats' : '',
             num(r.cv, x => 'CV ' + (x * 100).toFixed(1) + ' %'), num(r.rmssd_ms, x => 'RMSSD ' + x.toFixed(0) + ' ms'),
-            r.ai != null ? 'AI score ' + Number(r.ai).toFixed(2) : '', fmtTime(r.time)].filter(Boolean).join('  |  '));
+            r.ai != null ? 'AI score ' + Number(r.ai).toFixed(2) + (r.ai_dummy ? ' (test model)' : '') : '', fmtTime(r.time)].filter(Boolean).join('  |  '));
   add('p', 'Screening only - not a diagnosis');
   if (e.s) {
     const s = fromB64(e.s);

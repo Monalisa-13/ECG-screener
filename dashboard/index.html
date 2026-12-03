@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ward dashboard - ECG Screener</title>
+<style>
+:root{--ink:#1f2430;--paper:#f4f6f8;--line:#d9dee5;--green:#1f8a4c;--red:#c62828;--amber:#f0a81a;--grey:#6b7280}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{background:#fff;border-bottom:1px solid var(--line);padding:12px 16px}
+h1{margin:0 0 8px;font-size:22px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+input,button{min-height:44px;font:inherit;border:2px solid var(--ink);border-radius:8px;padding:0 12px;background:#fff;color:var(--ink)}
+input{width:280px;max-width:100%}
+button{font-weight:600;cursor:pointer}
+button.primary{background:var(--ink);color:#fff}
+#conn{font-weight:600}#conn.ok{color:var(--green)}#conn.bad{color:var(--red)}
+#lost{display:none;background:var(--red);color:#fff;text-align:center;padding:10px;font-weight:700}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px;padding:16px}
+.tile{background:#fff;border:2px solid var(--ink);border-radius:10px;overflow:hidden;cursor:pointer}
+.tile .top{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;font-weight:700}
+.tile .word{padding:12px;font-size:26px;font-weight:800}
+.tile.NORMAL .word{background:var(--green);color:#fff}
+.tile.DOCTOR .word{background:var(--red);color:#fff}
+.tile.RETAKE .word{background:var(--amber);color:var(--ink)}
+.tile.NONE .word{background:var(--line);color:var(--grey)}
+.tile .info{padding:8px 12px 12px;color:var(--grey)}
+.tile .info b{color:var(--ink)}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;background:var(--green)}
+.tile.off{filter:grayscale(1);opacity:.55}.tile.off .dot{background:var(--grey)}
+.tile.flash{animation:flash 1s infinite}
+@keyframes flash{50%{box-shadow:0 0 0 8px rgba(198,40,40,.55)}}
+.sim{font-weight:400;color:var(--grey)}
+#panel{margin:0 16px 24px;background:#fff;border:2px solid var(--ink);border-radius:10px;padding:14px}
+#panel[hidden]{display:none}
+#panel table{width:100%;border-collapse:collapse;margin:8px 0}
+#panel td,#panel th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+#panel canvas{width:100%;display:block;margin:6px 0;border:1px solid var(--line)}
+.note{font-weight:700}
+</style>
+</head>
+<body>
+<header>
+  <h1>Ward dashboard</h1>
+  <div class="row">
+    <input id="broker" aria-label="Broker address" value="ws://10.214.233.159:9001">
+    <button id="btnConnect">Connect</button>
+    <button id="btnMon" class="primary">Start monitoring</button>
+    <span id="conn">Not connected</span>
+  </div>
+</header>
+<div id="lost">Connection lost - trying to reconnect</div>
+<main id="tiles"></main>
+<section id="panel" hidden></section>
+
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const DEFAULT_BROKER = 'ws://10.214.233.159:9001';   // Asif's laptop; use ws://localhost:9001 if the broker runs here
+const RANK = { DOCTOR: 0, RETAKE: 1, NORMAL: 2, NONE: 3 };
+let client = null, beds = {}, selected = null, monitoring = false, audio = null;
+
+try { $('broker').value = localStorage.getItem('broker') || DEFAULT_BROKER; } catch (e) {}
+
+function cls(word) {
+  const k = (word || '').toUpperCase();
+  return k === 'NORMAL' ? 'NORMAL' : k.includes('DOCTOR') ? 'DOCTOR' : k === 'RETAKE' ? 'RETAKE' : 'NONE';
+}
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function ago(t) {
+  const d = new Date(t); if (isNaN(d)) return String(t);
+  const s = Math.max(0, (Date.now() - d) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+  return d.toLocaleString();
+}
+
+/* ---------- MQTT ---------- */
+function setConn(text, c) { $('conn').textContent = text; $('conn').className = c; $('lost').style.display = c === 'bad' ? 'block' : 'none'; }
+function connect() {
+  if (client) client.end(true);
+  const url = $('broker').value.trim();
+  try { localStorage.setItem('broker', url); } catch (e) {}
+  setConn('Connecting', '');
+  client = mqtt.connect(url, { reconnectPeriod: 2000, connectTimeout: 5000 });
+  client.on('connect', () => { setConn('Connected', 'ok'); client.subscribe('ward1/+/+'); });
+  client.on('close', () => setConn('Connection lost', 'bad'));
+  client.on('message', onMessage);
+}
+function onMessage(topic, buf, packet) {
+  const [, bed, kind] = topic.split('/');
+  const text = buf.toString();
+  const b = beds[bed] || (beds[bed] = { name: bed.replace(/^bed/, 'Bed '), status: 'offline', hist: [], hr: null, bat: null, flashUntil: 0, ecg: null });
+  try {
+    if (kind === 'status') b.status = text;
+    else if (kind === 'hr') b.hr = Number(text);
+    else if (kind === 'battery') b.bat = Number(text);
+    else if (kind === 'ecg') b.ecg = JSON.parse(text);
+    else if (kind === 'result') {
+      const r = JSON.parse(text), last = b.hist[0];
+      if (!r.time) r.time = new Date().toISOString();
+      if (!last || last.time !== r.time || last.result !== r.result) {
+        b.hist.unshift(r); b.hist = b.hist.slice(0, 10);
+        if (cls(r.result) === 'DOCTOR' && !packet.retain) {      // live alarm only, not an old retained message
+          b.flashUntil = Date.now() + 10000; beep(); setTimeout(render, 10100);
+        }
+      }
+    }
+  } catch (e) { console.warn('Bad message on', topic, e); }
+  render();
+}
+
+/* ---------- sound ---------- */
+$('btnMon').onclick = () => {
+  monitoring = true;
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  $('btnMon').textContent = 'Monitoring on'; beep();
+};
+function beep() {
+  if (!monitoring || !audio) return;
+  [0, 0.3].forEach(d => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
+    g.gain.setValueAtTime(0.2, audio.currentTime + d);
+    o.start(audio.currentTime + d); o.stop(audio.currentTime + d + 0.2);
+  });
+}
+
+/* ---------- tiles ---------- */
+function render() {
+  const main = $('tiles'); main.innerHTML = '';
+  const list = Object.entries(beds).sort((a, b) => {
+    const ra = RANK[cls((a[1].hist[0] || {}).result)], rb = RANK[cls((b[1].hist[0] || {}).result)];
+    return ra - rb || a[0].localeCompare(b[0], undefined, { numeric: true });
+  });
+  if (!list.length) main.append(el('p', '', 'Waiting for beds to appear.'));
+  for (const [id, b] of list) {
+    const r = b.hist[0], c = cls(r && r.result);
+    const t = el('div', 'tile ' + c + (b.status !== 'online' ? ' off' : '') + (Date.now() < b.flashUntil ? ' flash' : ''));
+    const top = el('div', 'top'), left = el('span');
+    left.append(el('span', 'dot'), b.name);
+    if (r && r.simulated) left.append(el('span', 'sim', ' - simulated'));
+    top.append(left, el('span', '', b.status));
+    const word = el('div', 'word', r ? r.result : 'No result yet');
+    const info = el('div', 'info');
+    if (r) {
+      info.append(el('div', '', r.reason || ''), el('div', '', ago(r.time)));
+    }
+    const vit = el('div');
+    vit.innerHTML = 'Heart rate <b></b> BPM &nbsp; Battery <b></b>';
+    const bs = vit.querySelectorAll('b');
+    bs[0].textContent = b.hr ? b.hr : (r && r.hr ? r.hr : '--');
+    bs[1].textContent = b.bat ? b.bat + '%' : '--';
+    info.append(vit);
+    t.append(top, word, info);
+    t.onclick = () => { selected = id; renderPanel(); };
+    main.append(t);
+  }
+  if (selected) renderPanel();
+}
+
+/* ---------- detail panel ---------- */
+function fromB64(b) {
+  const s = atob(b), u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+  return new Uint16Array(u.buffer, 0, Math.floor(u.length / 2));
+}
+function grid(ctx, w, h, n) {
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+  const step = w / n;
+  for (let i = 0; i * step <= w; i += 12) {
+    ctx.strokeStyle = i % 60 === 0 ? '#eab5b5' : '#f6dede'; ctx.lineWidth = i % 60 === 0 ? 1 : 0.6;
+    ctx.beginPath(); ctx.moveTo(i * step, 0); ctx.lineTo(i * step, h); ctx.stroke();
+  }
+  for (let y = 0; y <= h; y += step * 12) {
+    ctx.strokeStyle = '#f6dede'; ctx.lineWidth = 0.6;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+}
+function drawRow(c, arr) {
+  const w = c.width, h = c.height, ctx = c.getContext('2d');
+  grid(ctx, w, h, 3000);
+  let sum = 0, n = 0;
+  for (const v of arr) if (v !== 0xffff) { sum += v; n++; }
+  const base = n ? sum / n : 2048; let m = 60;
+  for (const v of arr) if (v !== 0xffff) m = Math.max(m, Math.abs(v - base));
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 1.2; ctx.beginPath();
+  let pen = false;
+  arr.forEach((v, i) => {
+    if (v === 0xffff) { pen = false; return; }
+    const x = i * w / 3000, y = h / 2 - (v - base) * (h * 0.42 / m);
+    pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true;
+  });
+  ctx.stroke();
+}
+function renderPanel() {
+  const b = beds[selected], p = $('panel');
+  if (!b) { p.hidden = true; return; }
+  p.hidden = false; p.innerHTML = '';
+  const close = el('button', '', 'Close'); close.onclick = () => { selected = null; p.hidden = true; };
+  p.append(close, el('h2', '', b.name + ' - last results'));
+  const tbl = el('table'), hd = el('tr');
+  ['Time', 'Result', 'Heart rate', 'AI score', 'Reason'].forEach(x => hd.append(el('th', '', x)));
+  tbl.append(hd);
+  b.hist.forEach(r => {
+    const tr = el('tr');
+    [new Date(r.time).toLocaleString(), r.result, r.hr > 0 ? r.hr + ' BPM' : '--',
+     r.ai != null ? Number(r.ai).toFixed(2) + (r.ai_dummy ? ' (test model)' : '') : '--', r.reason || ''].forEach(x => tr.append(el('td', '', x)));
+    tbl.append(tr);
+  });
+  p.append(tbl);
+  if (b.ecg && b.ecg.samples) {
+    p.append(el('h3', '', 'ECG snippet (30 s, three rows of 10 s)'));
+    const s = fromB64(b.ecg.samples);
+    for (let i = 0; i < 3; i++) {
+      const c = el('canvas'); c.width = 1000; c.height = 150; p.append(c);
+      drawRow(c, Array.from(s.slice(i * 3000, (i + 1) * 3000)));
+    }
+  } else p.append(el('p', '', 'No ECG snippet received for this bed yet.'));
+  p.append(el('p', 'note', 'Screening only - not a diagnosis'));
+}
+
+$('btnConnect').onclick = connect;
+setInterval(render, 15000);          // keep "5 min ago" fresh
+connect(); render();
+</script>
+</body>
+</html>
